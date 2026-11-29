@@ -37,6 +37,14 @@ on:
         required: false
         default: 'true'
 
+    secrets:
+      SYNC_TOKEN:
+        description: >-
+          PAT with contents:write + workflows:write. Upstream releases touch
+          .github/workflows/*, and GITHUB_TOKEN can never be granted the
+          workflows permission, so pushing the rebased branch needs this.
+        required: false
+
 permissions:
   contents: write
   id-token: write
@@ -53,9 +61,18 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
 
       # git rebase rewrites commits and therefore needs an identity; without it
       # the rebase dies with "empty ident name" before it even looks at content.
+      - name: Check sync token
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          if [ -z "${SYNC_TOKEN}" ]; then
+            echo "::warning::SYNC_TOKEN is not set. Upstream tags routinely touch .github/workflows/*, and GITHUB_TOKEN cannot be granted the workflows permission - the branch push will be rejected. Add a PAT as the SYNC_TOKEN secret."
+          fi
+
       - name: Configure git identity
         run: |
           git config user.name 'github-actions[bot]'
