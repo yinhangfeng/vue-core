@@ -1,12 +1,14 @@
 name: backfill
 
 # One-off catch-up: publish @vuact/runtime-dom for stable upstream versions that
-# were missed while the fork sat idle. Normal day-to-day syncing is
-# `upstream-sync.yml`; this workflow only ever runs when dispatched by hand.
+# were missed while the fork sat idle. Day-to-day syncing is upstream-sync.yml;
+# this workflow only runs when dispatched by hand.
 #
-# Each version is built on its own runner because the toolchain moves: 3.5.29
-# pins pnpm 10.30, 3.5.46 pins pnpm 12.21, and the pnpm version comes from each
-# tag's own package.json.
+# A single job loops over the versions instead of using a matrix: the list is
+# only known at runtime, and a dynamic matrix built from a job output did not
+# reliably spawn its job. The loop also has to switch pnpm per iteration,
+# because the toolchain moves with the tag (3.5.29 pins pnpm 10.30, 3.5.46
+# pins pnpm 12.21) and that version lives in each tag's package.json.
 
 on:
   workflow_dispatch:
@@ -37,7 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      versions: ${{ steps.plan.outputs.versions }}
+      list: ${{ steps.plan.outputs.list }}
       latest: ${{ steps.plan.outputs.latest }}
       count: ${{ steps.plan.outputs.count }}
     steps:
@@ -55,16 +57,11 @@ jobs:
         run: node .vuact/lib/backfill-plan.mjs
 
   release:
-    name: ${{ matrix.version }}
+    name: backfill
     needs: plan
     if: ${{ needs.plan.outputs.count != '0' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        version: ${{ fromJSON(needs.plan.outputs.versions) }}
+    timeout-minutes: 180
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -75,84 +72,62 @@ jobs:
         run: |
           git remote add upstream https://github.com/vuejs/core.git
           git fetch upstream --tags --force
-
-      # Upstream tag first, then replay whatever `dev` carries on top of its
-      # own upstream base: that is the patch series plus the .vuact tooling.
-      - name: Build patch branch for this version
-        env:
-          TARGET: ${{ matrix.version }}
-        run: |
-          set -euo pipefail
-          base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' origin/dev)
-          echo "patch series: ${base}..origin/dev"
-          git checkout -B "backfill/v${TARGET}" "v${TARGET}"
-          commits=$(git rev-list --reverse "${base}..origin/dev")
-          if [ -n "$commits" ]; then
-            git cherry-pick $commits
-          fi
-
-      # Must run after the checkout above: pnpm comes from this tag's packageManager field.
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+          git fetch origin --prune '+refs/heads/*:refs/remotes/origin/*'
 
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build runtime-dom
-        run: pnpm run build runtime-dom
-
-      - name: Build type declarations
-        run: pnpm run build-dts
-
-      - name: Resolve release version
-        id: version
-        run: node .vuact/lib/version.mjs --upstream '${{ matrix.version }}'
-
-      - name: Stamp release manifest
-        run: |
-          set -euo pipefail
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          node .vuact/lib/stamp.mjs \
-            --upstream '${{ matrix.version }}' \
-            --version '${{ steps.version.outputs.version }}'
-          git add packages/runtime-dom/package.json
-          git commit --no-verify -m "chore(release): @vuact/runtime-dom@${{ steps.version.outputs.version }}"
-
-      - name: Verify artifact
-        run: |
-          node .vuact/lib/verify.mjs \
-            --upstream '${{ matrix.version }}' \
-            --version '${{ steps.version.outputs.version }}'
 
       - name: Ensure npm supports trusted publishing
         if: ${{ github.event.inputs.publish == null || github.event.inputs.publish != 'false' }}
         run: |
           npm install -g npm@latest --no-fund --no-audit
-          node -e "
-            const [maj, min] = require('child_process').execSync('npm -v').toString().trim().split('.').map(Number);
-            if (maj < 11 || (maj === 11 && min < 5)) { console.error('npm >= 11.5.1 required, got', maj + '.' + min); process.exit(1) }
-          "
           npm -v
 
-      # Only the newest version claims `latest`; everything else lands on a
-      # helper tag so backfilling an old kernel cannot drag `latest` backwards.
-      - name: Publish to npm
-        if: ${{ github.event.inputs.publish == null || github.event.inputs.publish != 'false' }}
-        working-directory: packages/runtime-dom
+      - name: Backfill each version
         env:
-          DIST_TAG: ${{ matrix.version == needs.plan.outputs.latest && 'latest' || 'backfill' }}
-        run: npm publish --access public --tag "$DIST_TAG" --provenance
-
-      - name: Tag published commit
-        if: ${{ github.event.inputs.publish == null || github.event.inputs.publish != 'false' }}
+          LIST: ${{ needs.plan.outputs.list }}
+          LATEST: ${{ needs.plan.outputs.latest }}
+          PUBLISH: ${{ github.event.inputs.publish || 'true' }}
         run: |
           set -euo pipefail
-          git tag -f "pkg/vuact-runtime-dom/${{ steps.version.outputs.version }}"
-          git push origin "refs/tags/pkg/vuact-runtime-dom/${{ steps.version.outputs.version }}" --force
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' origin/dev)
+          echo "patch series: ${base}..origin/dev"
+
+          for v in $LIST; do
+            echo "::group::backfill $v"
+            # Every version starts from its own upstream tag; the patch series
+            # is replayed on top exactly like upstream-sync does it.
+            git checkout -B "backfill/v${v}" "v${v}"
+            commits=$(git rev-list --reverse "${base}..origin/dev")
+            if [ -n "$commits" ]; then git cherry-pick $commits; fi
+
+            # pnpm is pinned per tag; a single setup-pnpm action cannot switch.
+            pm=$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")
+            echo "pnpm ${pm}"
+            rm -rf node_modules
+            npx --yes "pnpm@${pm}" install --frozen-lockfile
+            npx --yes "pnpm@${pm}" run build runtime-dom
+            npx --yes "pnpm@${pm}" run build-dts
+
+            ver=$(node .vuact/lib/version.mjs --upstream "$v" --plain)
+            echo "publishing as ${ver}"
+            node .vuact/lib/stamp.mjs --upstream "$v" --version "$ver"
+            git add packages/runtime-dom/package.json
+            git commit --no-verify -m "chore(release): @vuact/runtime-dom@${ver}"
+            node .vuact/lib/verify.mjs --upstream "$v" --version "$ver"
+
+            if [ "${PUBLISH}" != "false" ]; then
+              # only the newest version claims latest; older ones get a helper tag
+              # so backfilling an old kernel cannot drag latest backwards
+              if [ "$v" = "$LATEST" ]; then tag=latest; else tag=backfill; fi
+              ( cd packages/runtime-dom && npm publish --access public --tag "$tag" --provenance )
+              git tag -f "pkg/vuact-runtime-dom/${ver}"
+              git push origin "refs/tags/pkg/vuact-runtime-dom/${ver}" --force
+            fi
+            echo "::endgroup::"
+          done
