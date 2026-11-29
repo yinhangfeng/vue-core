@@ -60,6 +60,7 @@ log(`planned ${todo.length} version(s): ${todo.join(', ') || '(none)'}`)
 setOutput('versions', JSON.stringify(todo))
 setOutput('count', String(todo.length))
 setOutput('latest', todo.at(-1) ?? '')
+setOutput('list', todo.join(' '))
 
 if (process.env.GITHUB_STEP_SUMMARY) {
   appendFileSync(
