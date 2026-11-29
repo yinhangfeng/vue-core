@@ -3,16 +3,18 @@ name: upstream-sync
 # Keeps the @vuact fork in lockstep with vuejs/core and publishes
 # @vuact/runtime-dom for every upstream release.
 #
-# Model:
-#   dev   -> newest *stable* upstream tag + the vuact patch series
-#   next  -> newest *prerelease* upstream tag + the same patch series
+#   dev   -> newest *stable* upstream tag + the vuact patch series -> latest
+#   next  -> newest *prerelease* upstream tag + the same patches   -> next
 #
-# Each run rebases those branches onto the new upstream tag (force-push), then
-# stamps `x.y.z-vuact.n` onto packages/runtime-dom, builds, verifies, publishes
+# Each track rebases its branch onto the new upstream tag (force-push), then
+# stamps x.y.z-vuact.n onto packages/runtime-dom, builds, verifies, publishes
 # and tags the exact commit that was published.
 #
 # The branches never contain a version bump, which is what made the old
-# workflow conflict on every upstream release.
+# workflow conflict on every upstream release. The per-track work lives in
+# _release.yml (a reusable workflow) because a job-level `if` cannot read the
+# matrix context, and putting the filter on the matrix job made GitHub reject
+# the whole file.
 
 on:
   schedule:
@@ -46,173 +48,29 @@ concurrency:
 
 permissions:
   contents: write
-  id-token: write # npm trusted publishing (OIDC) + provenance
-
-env:
-  NODE_VERSION: '24'
+  id-token: write
 
 jobs:
-  plan:
-    name: plan
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-      - name: Select tracks
-        id: plan
-        env:
-          TRACK: ${{ github.event.inputs.track }}
-        run: node .vuact/lib/track-matrix.mjs
+  stable:
+    name: stable (dev → latest)
+    if: ${{ (github.event.inputs.track || 'both') != 'prerelease' }}
+    uses: ./.github/workflows/_release.yml
+    with:
+      track: stable
+      branch: dev
+      dist_tag: latest
+      target: ${{ github.event.inputs.target || '' }}
+      force: ${{ github.event.inputs.force || 'false' }}
+      publish: ${{ github.event.inputs.publish || 'true' }}
 
-  release:
-    name: ${{ matrix.track }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    needs: plan
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Fetch upstream tags and all origin branches
-        run: |
-          git remote add upstream https://github.com/vuejs/core.git
-          git fetch upstream --tags --force
-          git fetch origin --prune '+refs/heads/*:refs/remotes/origin/*'
-
-      # Rebase first: if this fails, nothing is built or published.
-      - name: Rebase patch branch onto upstream
-        id: sync
-        env:
-          TRACK: ${{ matrix.track }}
-          BRANCH: ${{ matrix.branch }}
-          TARGET: ${{ github.event.inputs.target }}
-          FORCE: ${{ github.event.inputs.force }}
-        run: |
-          set -euo pipefail
-          extra=()
-          [ -n "${TARGET:-}" ] && extra+=(--target "$TARGET")
-          [ "${FORCE:-false}" = "true" ] && extra+=(--force)
-          node .vuact/lib/sync.mjs --track "$TRACK" --branch "$BRANCH" ${extra[@]+"${extra[@]}"}
-
-      - name: Push synced branch
-        if: ${{ steps.sync.outputs.changed == 'true' }}
-        env:
-          BRANCH: ${{ matrix.branch }}
-          ORIGIN_SHA: ${{ steps.sync.outputs.origin_sha }}
-        run: |
-          set -euo pipefail
-          if [ -n "${ORIGIN_SHA:-}" ]; then
-            # lease protects against a concurrent human push
-            git push --force-with-lease="refs/heads/$BRANCH:$ORIGIN_SHA" origin "HEAD:refs/heads/$BRANCH"
-          else
-            git push origin "HEAD:refs/heads/$BRANCH"
-          fi
-
-      - name: Resolve release version
-        if: ${{ steps.sync.outputs.need_release == 'true' }}
-        id: version
-        run: node .vuact/lib/version.mjs --upstream '${{ steps.sync.outputs.upstream }}'
-
-      - name: Skip (nothing to release)
-        if: ${{ steps.sync.outputs.need_release != 'true' }}
-        run: echo "::notice::${{ matrix.track }} is up to date; nothing to publish."
-
-      - name: Setup pnpm
-        if: ${{ steps.sync.outputs.need_release == 'true' }}
-        uses: pnpm/action-setup@v4
-
-      - name: Setup Node
-        if: ${{ steps.sync.outputs.need_release == 'true' }}
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
-
-      - name: Install dependencies
-        if: ${{ steps.sync.outputs.need_release == 'true' }}
-        run: pnpm install --frozen-lockfile
-
-      - name: Build runtime-dom
-        if: ${{ steps.sync.outputs.need_release == 'true' }}
-        run: pnpm run build runtime-dom
-
-      - name: Build type declarations
-        if: ${{ steps.sync.outputs.need_release == 'true' }}
-        run: pnpm run build-dts
-
-      # Release commit lives on a throw-away branch: `dev`/`next` stay clean
-      # (patches only), while the tag pins the exact published manifest.
-      - name: Stamp release manifest
-        if: ${{ steps.sync.outputs.need_release == 'true' }}
-        run: |
-          set -euo pipefail
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git checkout -B "release/v${{ steps.version.outputs.version }}"
-          node .vuact/lib/stamp.mjs \
-            --upstream '${{ steps.sync.outputs.upstream }}' \
-            --version '${{ steps.version.outputs.version }}'
-          git add packages/runtime-dom/package.json
-          git commit --no-verify -m "chore(release): @vuact/runtime-dom@${{ steps.version.outputs.version }}"
-
-      - name: Verify artifact
-        if: ${{ steps.sync.outputs.need_release == 'true' }}
-        run: |
-          node .vuact/lib/verify.mjs \
-            --upstream '${{ steps.sync.outputs.upstream }}' \
-            --version '${{ steps.version.outputs.version }}'
-
-      # Trusted publishing needs npm >= 11.5.1 and an id-token; no NPM_TOKEN.
-      - name: Ensure npm supports trusted publishing
-        if: ${{ steps.sync.outputs.need_release == 'true' && (github.event.inputs.publish == null || github.event.inputs.publish != 'false') }}
-        run: |
-          npm install -g npm@latest --no-fund --no-audit
-          node -e "
-            const [maj, min] = require('child_process').execSync('npm -v').toString().trim().split('.').map(Number);
-            if (maj < 11 || (maj === 11 && min < 5)) { console.error('npm >= 11.5.1 required, got', maj + '.' + min); process.exit(1) }
-          "
-          npm -v
-
-      - name: Publish to npm
-        if: ${{ steps.sync.outputs.need_release == 'true' && (github.event.inputs.publish == null || github.event.inputs.publish != 'false') }}
-        working-directory: packages/runtime-dom
-        run: npm publish --access public --tag '${{ matrix.dist_tag }}' --provenance
-
-      # Keep the legacy `beta` tag moving for prereleases; cosmetic, never fatal.
-      - name: Mirror prerelease to beta dist-tag
-        if: ${{ steps.sync.outputs.need_release == 'true' && matrix.track == 'prerelease' && (github.event.inputs.publish == null || github.event.inputs.publish != 'false') }}
-        continue-on-error: true
-        run: npm dist-tag add '@vuact/runtime-dom@${{ steps.version.outputs.version }}' beta
-
-      - name: Tag published commit
-        if: ${{ steps.sync.outputs.need_release == 'true' && (github.event.inputs.publish == null || github.event.inputs.publish != 'false') }}
-        run: |
-          set -euo pipefail
-          git tag -f "pkg/vuact-runtime-dom/${{ steps.version.outputs.version }}"
-          git push origin "refs/tags/pkg/vuact-runtime-dom/${{ steps.version.outputs.version }}" --force
-
-      - name: Job summary
-        if: ${{ always() && steps.sync.outputs.need_release == 'true' }}
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          UPSTREAM: ${{ steps.sync.outputs.upstream }}
-          BRANCH: ${{ matrix.branch }}
-          DIST_TAG: ${{ matrix.dist_tag }}
-        run: |
-          {
-            echo "### @vuact/runtime-dom@${VERSION}"
-            echo
-            echo "- upstream: `vue@${UPSTREAM}`"
-            echo "- branch: `${BRANCH}`"
-            echo "- npm dist-tag: `${DIST_TAG}`"
-            echo "- tag: `pkg/vuact-runtime-dom/${VERSION}`"
-          } >> "$GITHUB_STEP_SUMMARY"
+  prerelease:
+    name: prerelease (next → next)
+    if: ${{ (github.event.inputs.track || 'both') != 'stable' }}
+    uses: ./.github/workflows/_release.yml
+    with:
+      track: prerelease
+      branch: next
+      dist_tag: next
+      target: ${{ github.event.inputs.target || '' }}
+      force: ${{ github.event.inputs.force || 'false' }}
+      publish: ${{ github.event.inputs.publish || 'true' }}
