@@ -153,9 +153,21 @@ if (changed) {
       .map(s => s.trim())
       .filter(Boolean)
     tryGit('rebase', '--abort')
+    const detail = (err.stderr || '').toString().trim()
+
+    // No unmerged files means the rebase never got as far as comparing content
+    // (missing git identity, bad ref, ...). Report that honestly instead of
+    // sending someone hunting for a conflict that does not exist.
+    if (conflicts.length === 0) {
+      console.error(`[sync] error: rebase onto v${target} failed before touching content`)
+      console.error(detail)
+      summary(`### ${track}: rebase failed\n\n\`${branch}\` could not be rebased onto \`v${target}\`.\n\n\`\`\`\n${detail}\n\`\`\``)
+      process.exit(1)
+    }
+
     console.error(`[sync] error: rebase onto v${target} hit a conflict`)
-    if (conflicts.length) console.error(`[sync] conflicted files:\n  ${conflicts.join('\n  ')}`)
-    console.error((err.stderr || '').toString().trim())
+    console.error(`[sync] conflicted files:\n  ${conflicts.join('\n  ')}`)
+    console.error(detail)
     console.error(
       `\n[sync] resolve locally:\n` +
         `  git fetch upstream --tags\n` +
