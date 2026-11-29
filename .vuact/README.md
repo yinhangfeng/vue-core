@@ -161,3 +161,26 @@ node .vuact/lib/verify.mjs  --upstream 3.5.46 --version 3.5.46-vuact.0
   `if: github.repository == 'vuejs/core'`，不会真的发布 `@vue/*`，但会白跑全量测试）。
 - 每次 force-push `dev` / `next` 都会触发上游继承来的 `ci.yml`（push 到任意分支）。这算免费的
   回归验证，但如果它红了，先确认是不是 fork 环境本身的问题，别当成我们补丁坏了。
+
+## 补发历史版本（backfill）
+
+`upstream-sync.yml` 每次只发"最新"那个上游版本。如果 fork 停了一段时间，中间的正式版不会自动补。
+这是 `.github/workflows/backfill.yml` 的职责（只能手动触发）：
+
+- `versions` 留空 = 自动算出所有"上游有 tag、registry 没有对应 `-vuact.*`"的正式版；
+- `versions=3.5.29,3.5.30` = 只补指定的几个；
+- `publish=false` = 只构建和校验。
+
+行为差异要注意：
+
+- 每个版本一个独立 runner，因为工具链是按 tag 走的（3.5.29 是 pnpm 10.30，3.5.46 是 pnpm 12.21），
+  pnpm 版本由各 tag 自己的 `packageManager` 决定；
+- 只有**最新的那个版本**会发布到 `latest`，其余落到辅助 tag `backfill`，避免补旧版本把 `latest` 拖回去；
+- 每个版本都会打 `pkg/vuact-runtime-dom/<version>` tag；
+- 已发布过的版本会被跳过，所以失败后直接重跑即可，不会重复发布。
+
+补完后建议把辅助 tag 清掉（需要带 token 的 npm 登录，OIDC 只覆盖 publish）：
+
+```bash
+npm dist-tag rm @vuact/runtime-dom backfill
+```
