@@ -64,7 +64,26 @@ npmjs.com → `@vuact/runtime-dom` → Settings → Trusted Publisher → GitHub
 不需要配 `NPM_TOKEN`。工作流带 `id-token: write`，npm ≥ 11.5.1 会自动换取短期凭证并附加
 provenance 签名；工作流里那一步 `Ensure npm supports trusted publishing` 就是在兜这个版本要求。
 
-### 2. 允许 force-push `dev`
+### 2. `SYNC_TOKEN` secret（必需）
+
+上游每次发版都会改 `.github/workflows/*`，而 **`GITHUB_TOKEN` 永远拿不到 `workflows` 权限**
+（GitHub 不提供这个权限位）。没有 PAT 时，rebase 完成后推送会直接被拒：
+
+```
+! [remote rejected] HEAD -> dev
+(refusing to allow a GitHub App to create or update workflow ... without `workflows` permission)
+```
+
+在仓库 Settings → Secrets and variables → Actions 里加 `SYNC_TOKEN`，建议用**只授权本仓库**的
+fine-grained PAT（Contents: Read and write，Workflows: Read and write，其它全不给）。
+
+> 注意：仓库 secrets 对仓库内所有 workflow 可见，而本仓库还带着从上游继承来的 `ci.yml` /
+> `test.yml`。所以这个 PAT 必须最小权限、只限本仓库，不要用全仓库通配的个人 token。
+
+工作流里 `secrets: inherit` 会把 `SYNC_TOKEN` 传给 `_release.yml`，checkout 用它作为
+持久化凭据；没配时会打一条 warning 并在 push 那步失败。
+
+### 3. 允许 force-push `dev`
 
 工作流会 `git push --force-with-lease` 覆盖 `dev`。如果 `dev` 开了分支保护：
 
@@ -73,7 +92,7 @@ provenance 签名；工作流里那一步 `Ensure npm supports trusted publishin
 
 否则第 2 步就会失败（且不会有任何发布动作，这是安全的失败方向）。
 
-### 3. 首次归一化 `dev`
+### 4. 首次归一化 `dev`
 
 当前 `dev` 的两个补丁提交里含版本号，**必须先归一化一次**，否则第一次运行必定冲突：
 
