@@ -54,6 +54,13 @@ jobs:
         with:
           fetch-depth: 0
 
+      # git rebase rewrites commits and therefore needs an identity; without it
+      # the rebase dies with "empty ident name" before it even looks at content.
+      - name: Configure git identity
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
       - name: Fetch upstream tags and all origin branches
         run: |
           git remote add upstream https://github.com/vuejs/core.git
@@ -126,8 +133,6 @@ jobs:
         if: ${{ steps.sync.outputs.need_release == 'true' }}
         run: |
           set -euo pipefail
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git checkout -B "release/v${{ steps.version.outputs.version }}"
           node .vuact/lib/stamp.mjs \
             --upstream '${{ steps.sync.outputs.upstream }}' \
