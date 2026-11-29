@@ -17,7 +17,12 @@ if (!upstream) fatal('usage: version.mjs --upstream <x.y.z>')
 const { versions } = await fetchPublished()
 const version = nextVuactVersion(upstream, versions)
 
-console.log(`[version] next release for upstream ${upstream}: ${version}`)
+if (args.plain) {
+  // machine-readable: used by the backfill loop
+  console.log(version)
+} else {
+  console.log(`[version] next release for upstream ${upstream}: ${version}`)
+}
 if (process.env.GITHUB_OUTPUT) {
   const { appendFileSync } = await import('node:fs')
   appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\n`)
