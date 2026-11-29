@@ -52,21 +52,29 @@ env:
   NODE_VERSION: '24'
 
 jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Select tracks
+        id: plan
+        env:
+          TRACK: ${{ github.event.inputs.track }}
+        run: node .vuact/lib/track-matrix.mjs
+
   release:
     name: ${{ matrix.track }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    if: ${{ (github.event.inputs.track || 'both') == 'both' || (github.event.inputs.track || 'both') == matrix.track }}
+    needs: plan
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - track: stable
-            branch: dev
-            dist_tag: latest
-          - track: prerelease
-            branch: next
-            dist_tag: next
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
 
     steps:
       - name: Checkout
