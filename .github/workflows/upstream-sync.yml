@@ -38,9 +38,10 @@ on:
         type: boolean
         default: true
 
-# One run per track; never cancel a half-finished push/publish.
+# One run at a time, whichever trigger fired: two runs must never race on the
+# same branch push.
 concurrency:
-  group: upstream-sync-${{ github.event.inputs.track || 'both' }}
+  group: upstream-sync
   cancel-in-progress: false
 
 permissions:
@@ -180,7 +181,7 @@ jobs:
 
       # Keep the legacy `beta` tag moving for prereleases; cosmetic, never fatal.
       - name: Mirror prerelease to beta dist-tag
-        if: ${{ matrix.track == 'prerelease' && (github.event.inputs.publish == null || github.event.inputs.publish != 'false') }}
+        if: ${{ steps.sync.outputs.need_release == 'true' && matrix.track == 'prerelease' && (github.event.inputs.publish == null || github.event.inputs.publish != 'false') }}
         continue-on-error: true
         run: npm dist-tag add '@vuact/runtime-dom@${{ steps.version.outputs.version }}' beta
 
@@ -188,8 +189,8 @@ jobs:
         if: ${{ steps.sync.outputs.need_release == 'true' && (github.event.inputs.publish == null || github.event.inputs.publish != 'false') }}
         run: |
           set -euo pipefail
-          git tag -f "vuact-v${{ steps.version.outputs.version }}"
-          git push origin "refs/tags/vuact-v${{ steps.version.outputs.version }}" --force
+          git tag -f "pkg/vuact-runtime-dom/${{ steps.version.outputs.version }}"
+          git push origin "refs/tags/pkg/vuact-runtime-dom/${{ steps.version.outputs.version }}" --force
 
       - name: Job summary
         if: ${{ always() && steps.sync.outputs.need_release == 'true' }}
@@ -202,8 +203,8 @@ jobs:
           {
             echo "### @vuact/runtime-dom@${VERSION}"
             echo
-            echo "- upstream: \`vue@${UPSTREAM}\`"
-            echo "- branch: \`${BRANCH}\`"
-            echo "- npm dist-tag: \`${DIST_TAG}\`"
-            echo "- tag: \`vuact-v${VERSION}\`"
+            echo "- upstream: `vue@${UPSTREAM}`"
+            echo "- branch: `${BRANCH}`"
+            echo "- npm dist-tag: `${DIST_TAG}`"
+            echo "- tag: `pkg/vuact-runtime-dom/${VERSION}`"
           } >> "$GITHUB_STEP_SUMMARY"
