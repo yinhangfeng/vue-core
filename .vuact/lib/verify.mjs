@@ -76,6 +76,18 @@ check('@vue/* pinned to upstream', () => {
   return vueDeps.map(([n, r]) => `${n}@${r}`).join(', ')
 })
 
+check('repository points at the build repo', () => {
+  const buildRepo = process.env.GITHUB_REPOSITORY || 'yinhangfeng/vue-core'
+  const url = typeof pkg.repository === 'string' ? pkg.repository : pkg.repository?.url
+  assert(url, 'package.json has no repository.url; provenance verification will reject the upload')
+  const normalised = String(url).replace(/^git\+/, '').replace(/\.git$/, '')
+  assert(
+    normalised === `https://github.com/${buildRepo}`,
+    `repository.url is "${url}", expected the build repo ${buildRepo} (provenance checks this)`,
+  )
+  return normalised
+})
+
 // --- build output ----------------------------------------------------------
 
 const collectExportTargets = node => {
