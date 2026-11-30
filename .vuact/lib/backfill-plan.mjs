@@ -59,7 +59,10 @@ log(`planned ${todo.length} version(s): ${todo.join(', ') || '(none)'}`)
 
 setOutput('versions', JSON.stringify(todo))
 setOutput('count', String(todo.length))
-setOutput('latest', todo.at(-1) ?? '')
+// Who is allowed to claim the `latest` dist-tag: the newest stable upstream
+// version overall. If that one is already published (so it is not in this
+// batch), nobody claims latest and the existing tag is left alone.
+setOutput('latest', stable.at(-1) ?? '')
 setOutput('list', todo.join(' '))
 
 if (process.env.GITHUB_STEP_SUMMARY) {
