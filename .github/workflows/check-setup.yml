@@ -1,0 +1,74 @@
+name: check-setup
+
+# Verifies the one thing that silently breaks the release pipeline: whether
+# SYNC_TOKEN can push changes under .github/workflows.
+#
+# Upstream releases routinely edit those files, and GITHUB_TOKEN can never be
+# granted the workflows permission, so a missing/mis-scoped SYNC_TOKEN only
+# shows up as a rejected push in the middle of a release run. Run this after
+# creating, rotating, or renaming the secret.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Is SYNC_TOKEN set?
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          if [ -z "${SYNC_TOKEN}" ]; then
+            echo "::error::SYNC_TOKEN is not set. Add a fine-grained PAT with Contents:write + Workflows:write as a repository secret named SYNC_TOKEN."
+            exit 1
+          fi
+          echo "SYNC_TOKEN is set (${#SYNC_TOKEN} characters)"
+
+      - name: Can it push a workflow file?
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -B token-check
+          stamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          mkdir -p .github/workflows
+          printf '%s\n' \
+            "# canary written by check-setup at ${stamp}" \
+            "name: token-check-canary" \
+            "on: workflow_dispatch" \
+            "jobs:" \
+            "  noop:" \
+            "    runs-on: ubuntu-latest" \
+            "    steps:" \
+            "      - run: echo canary" \
+            > .github/workflows/token-check-canary.yml
+          git add .github/workflows/token-check-canary.yml
+          git commit --no-verify -m "chore: token canary ${stamp}"
+          if git push --force origin HEAD:refs/heads/token-check; then
+            echo "::notice::OK - SYNC_TOKEN can push .github/workflows changes"
+            git push origin --delete token-check >/dev/null 2>&1 || echo "::warning::could not delete the throwaway branch token-check"
+          else
+            echo "::error::Push rejected. SYNC_TOKEN needs 'Workflows: Read and write' on yinhangfeng/vue-core."
+            exit 1
+          fi
+
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          {
+            echo "### check-setup"
+            echo
+            echo "- SYNC_TOKEN present: see the 'Is SYNC_TOKEN set?' step"
+            echo "- workflow-file push: see 'Can it push a workflow file?' step"
+          } >> "$GITHUB_STEP_SUMMARY"
