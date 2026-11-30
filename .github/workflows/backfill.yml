@@ -6,9 +6,9 @@ name: backfill
 #
 # A single job loops over the versions instead of using a matrix: the list is
 # only known at runtime, and a dynamic matrix built from a job output did not
-# reliably spawn its job. The loop also has to switch pnpm per iteration,
-# because the toolchain moves with the tag (3.5.29 pins pnpm 10.30, 3.5.46
-# pins pnpm 12.21) and that version lives in each tag's package.json.
+# reliably spawn its job. The loop also switches pnpm per iteration, because the
+# toolchain moves with the tag (3.5.29 pins pnpm 10.30, 3.5.46 pins pnpm 12.21)
+# and that version lives in each tag's package.json.
 
 on:
   workflow_dispatch:
@@ -61,7 +61,7 @@ jobs:
     needs: plan
     if: ${{ needs.plan.outputs.count != '0' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -98,10 +98,14 @@ jobs:
           base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' origin/dev)
           echo "patch series: ${base}..origin/dev"
 
-          for v in $LIST; do
-            echo "::group::backfill $v"
-            # Every version starts from its own upstream tag; the patch series
-            # is replayed on top exactly like upstream-sync does it.
+          do_one() {
+            local v="$1"
+            local commits pm ver tag
+
+            # Every version starts from its own upstream tag; the patch series is
+            # replayed on top exactly the way upstream-sync does it.
+            git reset --hard -q
+            git clean -fdq
             git checkout -B "backfill/v${v}" "v${v}"
             commits=$(git rev-list --reverse "${base}..origin/dev")
             if [ -n "$commits" ]; then git cherry-pick $commits; fi
@@ -109,25 +113,41 @@ jobs:
             # pnpm is pinned per tag; a single setup-pnpm action cannot switch.
             pm=$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")
             echo "pnpm ${pm}"
-            rm -rf node_modules
             npx --yes "pnpm@${pm}" install --frozen-lockfile
             npx --yes "pnpm@${pm}" run build runtime-dom
             npx --yes "pnpm@${pm}" run build-dts
 
             ver=$(node .vuact/lib/version.mjs --upstream "$v" --plain)
-            echo "publishing as ${ver}"
+            echo "release version: ${ver}"
             node .vuact/lib/stamp.mjs --upstream "$v" --version "$ver"
             git add packages/runtime-dom/package.json
             git commit --no-verify -m "chore(release): @vuact/runtime-dom@${ver}"
             node .vuact/lib/verify.mjs --upstream "$v" --version "$ver"
 
             if [ "${PUBLISH}" != "false" ]; then
-              # only the newest version claims latest; older ones get a helper tag
-              # so backfilling an old kernel cannot drag latest backwards
+              # Only the newest stable upstream version may claim `latest`;
+              # everything else lands on a helper tag so that backfilling an old
+              # kernel can never drag `latest` backwards.
               if [ "$v" = "$LATEST" ]; then tag=latest; else tag=backfill; fi
               ( cd packages/runtime-dom && npm publish --access public --tag "$tag" --provenance )
               git tag -f "pkg/vuact-runtime-dom/${ver}"
               git push origin "refs/tags/pkg/vuact-runtime-dom/${ver}" --force
             fi
+          }
+
+          failed=""
+          for v in $LIST; do
+            echo "::group::backfill ${v}"
+            # One broken version must not take the rest of the batch down with it.
+            if ! ( set -euo pipefail; do_one "$v" ); then
+              echo "::error::backfill ${v} failed"
+              failed="${failed} ${v}"
+            fi
             echo "::endgroup::"
           done
+
+          if [ -n "${failed}" ]; then
+            echo "::error::backfill failed for:${failed}"
+            exit 1
+          fi
+          echo "backfilled every planned version"
