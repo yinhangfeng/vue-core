@@ -16,7 +16,10 @@ import { fetchPublished, vuactVersionsFor } from './registry.mjs'
 const MAX_BACKFILL = 40
 
 const args = parseArgs(process.argv.slice(2))
-const requested = args.versions && args.versions !== true ? String(args.versions) : ''
+// The workflow passes the list through the environment; accepting both keeps it
+// usable from a shell without a wrapper.
+const rawRequested = args.versions ?? process.env.VERSIONS ?? ''
+const requested = rawRequested === true ? '' : String(rawRequested)
 
 const { versions: published } = await fetchPublished()
 const tags = gitTags()
