@@ -43,6 +43,10 @@ on:
         description: Keep the fork's .github instead of taking upstream's (avoids needing a PAT)
         type: boolean
         default: false
+      backfill:
+        description: 'Backfill instead of syncing: stable versions, comma separated (e.g. 3.5.29,3.5.45). Empty = normal sync.'
+        type: string
+        required: false
 
 # One run at a time, whichever trigger fired: two runs must never race on the
 # same branch push.
@@ -57,7 +61,7 @@ permissions:
 jobs:
   stable:
     name: stable (dev → latest)
-    if: ${{ (github.event.inputs.track || 'both') != 'prerelease' }}
+    if: ${{ (github.event.inputs.backfill || '') == '' && (github.event.inputs.track || 'both') != 'prerelease' }}
     uses: ./.github/workflows/_release.yml
     secrets: inherit
     with:
@@ -71,7 +75,7 @@ jobs:
 
   prerelease:
     name: prerelease (next → next)
-    if: ${{ (github.event.inputs.track || 'both') != 'stable' }}
+    if: ${{ (github.event.inputs.backfill || '') == '' && (github.event.inputs.track || 'both') != 'stable' }}
     uses: ./.github/workflows/_release.yml
     secrets: inherit
     with:
@@ -82,3 +86,84 @@ jobs:
       force: ${{ github.event.inputs.force || 'false' }}
       publish: ${{ github.event.inputs.publish || 'true' }}
       keep_fork_ci: ${{ github.event.inputs.keep_fork_ci || 'false' }}
+
+  # Publishing here rather than in its own workflow file is deliberate: npm's
+  # Trusted Publisher is configured per workflow filename (`upstream-sync.yml`),
+  # and a different filename gets no OIDC credential at all ("ENEEDAUTH").
+  backfill:
+    name: backfill
+    if: ${{ (github.event.inputs.backfill || '') != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+      - name: Fetch upstream tags
+        run: |
+          git remote add upstream https://github.com/vuejs/core.git
+          git fetch upstream --tags --force
+          git fetch origin --prune '+refs/heads/*:refs/remotes/origin/*'
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Ensure npm supports trusted publishing
+        if: ${{ github.event.inputs.publish != 'false' }}
+        run: |
+          npm install -g npm@latest --no-fund --no-audit
+          node -e "
+            const [maj, min] = require('child_process').execSync('npm -v').toString().trim().split('.').map(Number);
+            if (maj < 11 || (maj === 11 && min < 5)) { console.error('npm >= 11.5.1 required, got', maj + '.' + min); process.exit(1) }
+          "
+          npm -v
+
+      - name: Plan versions
+        id: plan
+        env:
+          VERSIONS: ${{ github.event.inputs.backfill }}
+        run: node .vuact/lib/backfill-plan.mjs
+
+      # Checkout of each old tag removes .vuact/, so keep a copy outside the tree.
+      - name: Stash the tooling
+        run: |
+          mkdir -p "$RUNNER_TEMP/vuact-kit"
+          cp -R .vuact/. "$RUNNER_TEMP/vuact-kit/"
+
+      - name: Backfill each version
+        if: ${{ steps.plan.outputs.count != '0' }}
+        env:
+          LIST: ${{ steps.plan.outputs.list }}
+          LATEST: ${{ steps.plan.outputs.latest }}
+          PUBLISH: ${{ github.event.inputs.publish || 'true' }}
+          VUACT_KIT: ${{ runner.temp }}/vuact-kit
+        run: |
+          set -uo pipefail
+          base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' origin/dev)
+          echo "patch series: ${base}..origin/dev"
+
+          failed=""
+          for v in $LIST; do
+            # The per-version script is a separate process so `set -e` is real
+            # inside it; a failed publish can never reach the tag push.
+            if ! bash "$VUACT_KIT/lib/backfill-one.sh" "$v" "$base" "$LATEST" "$PUBLISH"; then
+              echo "::error::backfill ${v} failed"
+              failed="${failed} ${v}"
+            fi
+          done
+
+          if [ -n "${failed}" ]; then
+            echo "::error::backfill failed for:${failed}"
+            exit 1
+          fi
+          echo "backfilled every planned version"
