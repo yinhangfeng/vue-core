@@ -1,0 +1,244 @@
+name: release-one-track
+
+# Shared implementation for one release track. Called by upstream-sync.yml.
+#
+# It exists as a reusable workflow because the track filter has to live on the
+# *caller's* job: a job-level `if` cannot read `matrix`, and GitHub rejected the
+# whole workflow file when it tried.
+
+on:
+  workflow_call:
+    inputs:
+      track:
+        description: stable | prerelease
+        type: string
+        required: true
+      branch:
+        description: Branch carrying the patch series
+        type: string
+        required: true
+      dist_tag:
+        description: npm dist-tag for this track
+        type: string
+        required: true
+      target:
+        description: Force a specific upstream version (empty = newest tag)
+        type: string
+        required: false
+        default: ''
+      force:
+        description: Release even when already based on the target
+        type: string
+        required: false
+        default: 'false'
+      publish:
+        description: Publish to npm (false = build and verify only)
+        type: string
+        required: false
+        default: 'true'
+      keep_fork_ci:
+        description: >-
+          Keep the fork's own .github/ instead of inheriting upstream's. Needed
+          when the push must not modify .github/workflows/*, because only a PAT
+          with the workflows permission is allowed to do that.
+        type: string
+        required: false
+        default: 'false'
+
+    secrets:
+      SYNC_TOKEN:
+        description: >-
+          PAT with contents:write + workflows:write. Upstream releases touch
+          .github/workflows/*, and GITHUB_TOKEN can never be granted the
+          workflows permission, so pushing the rebased branch needs this.
+        required: false
+
+permissions:
+  contents: write
+  id-token: write
+
+env:
+  NODE_VERSION: '24'
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      # git rebase rewrites commits and therefore needs an identity; without it
+      # the rebase dies with "empty ident name" before it even looks at content.
+      - name: Check sync token
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          if [ -z "${SYNC_TOKEN}" ]; then
+            echo "::warning::SYNC_TOKEN is not set. Upstream tags routinely touch .github/workflows/*, and GITHUB_TOKEN cannot be granted the workflows permission - the branch push will be rejected. Add a PAT as the SYNC_TOKEN secret."
+          fi
+
+      - name: Configure git identity
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+      - name: Fetch upstream tags and all origin branches
+        run: |
+          git remote add upstream https://github.com/vuejs/core.git
+          git fetch upstream --tags --force
+          git fetch origin --prune '+refs/heads/*:refs/remotes/origin/*'
+
+      # Rebase first: if this fails, nothing is built or published.
+      - name: Rebase patch branch onto upstream
+        id: sync
+        env:
+          TRACK: ${{ inputs.track }}
+          BRANCH: ${{ inputs.branch }}
+          TARGET: ${{ inputs.target }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          extra=()
+          [ -n "${TARGET:-}" ] && extra+=(--target "$TARGET")
+          [ "${FORCE:-false}" = "true" ] && extra+=(--force)
+          node .vuact/lib/sync.mjs --track "$TRACK" --branch "$BRANCH" ${extra[@]+"${extra[@]}"}
+
+      - name: Keep fork CI config
+        if: ${{ steps.sync.outputs.changed == 'true' && inputs.keep_fork_ci == 'true' }}
+        env:
+          ORIGIN_SHA: ${{ steps.sync.outputs.origin_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ORIGIN_SHA:-}" ]; then
+            echo "no previous tip; nothing to restore"
+            exit 0
+          fi
+          # Upstream keeps editing .github/workflows/*, and only a token with the
+          # workflows permission may push those. Restoring the fork's own .github
+          # keeps the net tree unchanged for that path.
+          tmp=$(mktemp -d)
+          git archive "$ORIGIN_SHA" .github | tar -x -C "$tmp"
+          rm -rf .github
+          cp -R "$tmp/.github" .
+          rm -rf "$tmp"
+          git add -A .github
+          if git diff --cached --quiet; then
+            echo "nothing to restore"
+            exit 0
+          fi
+          git commit --no-verify -m "chore: keep fork CI config instead of upstream's"
+
+      - name: Push synced branch
+        if: ${{ steps.sync.outputs.changed == 'true' }}
+        env:
+          BRANCH: ${{ inputs.branch }}
+          ORIGIN_SHA: ${{ steps.sync.outputs.origin_sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ORIGIN_SHA:-}" ]; then
+            git push --force-with-lease="refs/heads/$BRANCH:$ORIGIN_SHA" origin "HEAD:refs/heads/$BRANCH"
+          else
+            git push origin "HEAD:refs/heads/$BRANCH"
+          fi
+
+      - name: Resolve release version
+        if: ${{ steps.sync.outputs.need_release == 'true' }}
+        id: version
+        run: node .vuact/lib/version.mjs --upstream '${{ steps.sync.outputs.upstream }}'
+
+      - name: Skip (nothing to release)
+        if: ${{ steps.sync.outputs.need_release != 'true' }}
+        run: echo "::notice::${{ inputs.track }} is up to date; nothing to publish."
+
+      - name: Setup pnpm
+        if: ${{ steps.sync.outputs.need_release == 'true' }}
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node
+        if: ${{ steps.sync.outputs.need_release == 'true' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Install dependencies
+        if: ${{ steps.sync.outputs.need_release == 'true' }}
+        run: pnpm install --frozen-lockfile
+
+      - name: Build runtime-dom
+        if: ${{ steps.sync.outputs.need_release == 'true' }}
+        run: pnpm run build runtime-dom
+
+      - name: Build type declarations
+        if: ${{ steps.sync.outputs.need_release == 'true' }}
+        run: pnpm run build-dts
+
+      # The release commit lives on a throw-away branch: `dev`/`next` stay clean
+      # (patch series only), while the tag pins the exact published manifest.
+      - name: Stamp release manifest
+        if: ${{ steps.sync.outputs.need_release == 'true' }}
+        run: |
+          set -euo pipefail
+          git checkout -B "release/v${{ steps.version.outputs.version }}"
+          node .vuact/lib/stamp.mjs \
+            --upstream '${{ steps.sync.outputs.upstream }}' \
+            --version '${{ steps.version.outputs.version }}'
+          git add packages/runtime-dom/package.json
+          git commit --no-verify -m "chore(release): @vuact/runtime-dom@${{ steps.version.outputs.version }}"
+
+      - name: Verify artifact
+        if: ${{ steps.sync.outputs.need_release == 'true' }}
+        run: |
+          node .vuact/lib/verify.mjs \
+            --upstream '${{ steps.sync.outputs.upstream }}' \
+            --version '${{ steps.version.outputs.version }}'
+
+      # Trusted publishing needs npm >= 11.5.1 and an id-token; no NPM_TOKEN.
+      - name: Ensure npm supports trusted publishing
+        if: ${{ steps.sync.outputs.need_release == 'true' && inputs.publish != 'false' }}
+        run: |
+          npm install -g npm@latest --no-fund --no-audit
+          node -e "
+            const [maj, min] = require('child_process').execSync('npm -v').toString().trim().split('.').map(Number);
+            if (maj < 11 || (maj === 11 && min < 5)) { console.error('npm >= 11.5.1 required, got', maj + '.' + min); process.exit(1) }
+          "
+          npm -v
+
+      - name: Publish to npm
+        if: ${{ steps.sync.outputs.need_release == 'true' && inputs.publish != 'false' }}
+        working-directory: packages/runtime-dom
+        run: npm publish --access public --tag '${{ inputs.dist_tag }}' --provenance
+
+      # Keep the legacy `beta` tag moving for prereleases; cosmetic, never fatal.
+      - name: Mirror prerelease to beta dist-tag
+        if: ${{ steps.sync.outputs.need_release == 'true' && inputs.dist_tag == 'next' && inputs.publish != 'false' }}
+        continue-on-error: true
+        run: npm dist-tag add '@vuact/runtime-dom@${{ steps.version.outputs.version }}' beta
+
+      - name: Tag published commit
+        if: ${{ steps.sync.outputs.need_release == 'true' && inputs.publish != 'false' }}
+        run: |
+          set -euo pipefail
+          git tag -f "pkg/vuact-runtime-dom/${{ steps.version.outputs.version }}"
+          git push origin "refs/tags/pkg/vuact-runtime-dom/${{ steps.version.outputs.version }}" --force
+
+      - name: Job summary
+        if: ${{ always() && steps.sync.outputs.need_release == 'true' }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          UPSTREAM: ${{ steps.sync.outputs.upstream }}
+          BRANCH: ${{ inputs.branch }}
+          DIST_TAG: ${{ inputs.dist_tag }}
+        run: |
+          {
+            echo "### @vuact/runtime-dom@${VERSION}"
+            echo
+            echo "- upstream: \`vue@${UPSTREAM}\`"
+            echo "- branch: \`${BRANCH}\`"
+            echo "- npm dist-tag: \`${DIST_TAG}\`"
+            echo "- tag: \`pkg/vuact-runtime-dom/${VERSION}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
