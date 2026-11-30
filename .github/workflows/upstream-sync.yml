@@ -39,6 +39,10 @@ on:
         description: Publish to npm (false = rebase, build and verify only)
         type: boolean
         default: true
+      keep_fork_ci:
+        description: Keep the fork's .github instead of taking upstream's (avoids needing a PAT)
+        type: boolean
+        default: false
 
 # One run at a time, whichever trigger fired: two runs must never race on the
 # same branch push.
@@ -63,6 +67,7 @@ jobs:
       target: ${{ github.event.inputs.target || '' }}
       force: ${{ github.event.inputs.force || 'false' }}
       publish: ${{ github.event.inputs.publish || 'true' }}
+      keep_fork_ci: ${{ github.event.inputs.keep_fork_ci || 'false' }}
 
   prerelease:
     name: prerelease (next → next)
@@ -76,3 +81,4 @@ jobs:
       target: ${{ github.event.inputs.target || '' }}
       force: ${{ github.event.inputs.force || 'false' }}
       publish: ${{ github.event.inputs.publish || 'true' }}
+      keep_fork_ci: ${{ github.event.inputs.keep_fork_ci || 'false' }}

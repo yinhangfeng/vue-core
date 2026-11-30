@@ -36,6 +36,14 @@ on:
         type: string
         required: false
         default: 'true'
+      keep_fork_ci:
+        description: >-
+          Keep the fork's own .github/ instead of inheriting upstream's. Needed
+          when the push must not modify .github/workflows/*, because only a PAT
+          with the workflows permission is allowed to do that.
+        type: string
+        required: false
+        default: 'false'
 
     secrets:
       SYNC_TOKEN:
@@ -98,6 +106,31 @@ jobs:
           [ -n "${TARGET:-}" ] && extra+=(--target "$TARGET")
           [ "${FORCE:-false}" = "true" ] && extra+=(--force)
           node .vuact/lib/sync.mjs --track "$TRACK" --branch "$BRANCH" ${extra[@]+"${extra[@]}"}
+
+      - name: Keep fork CI config
+        if: ${{ steps.sync.outputs.changed == 'true' && inputs.keep_fork_ci == 'true' }}
+        env:
+          ORIGIN_SHA: ${{ steps.sync.outputs.origin_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ORIGIN_SHA:-}" ]; then
+            echo "no previous tip; nothing to restore"
+            exit 0
+          fi
+          # Upstream keeps editing .github/workflows/*, and only a token with the
+          # workflows permission may push those. Restoring the fork's own .github
+          # keeps the net tree unchanged for that path.
+          tmp=$(mktemp -d)
+          git archive "$ORIGIN_SHA" .github | tar -x -C "$tmp"
+          rm -rf .github
+          cp -R "$tmp/.github" .
+          rm -rf "$tmp"
+          git add -A .github
+          if git diff --cached --quiet; then
+            echo "nothing to restore"
+            exit 0
+          fi
+          git commit --no-verify -m "chore: keep fork CI config instead of upstream's"
 
       - name: Push synced branch
         if: ${{ steps.sync.outputs.changed == 'true' }}
