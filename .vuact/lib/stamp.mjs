@@ -26,6 +26,17 @@ pkg.name = '@vuact/runtime-dom'
 pkg.version = version
 pkg.description = '@vuact/runtime-dom'
 
+// Provenance verification rejects the upload when repository.url does not name
+// the repo that produced the build ("expected to match ... from provenance"),
+// and upstream's value still points at vuejs/core.
+const buildRepo = process.env.GITHUB_REPOSITORY || 'yinhangfeng/vue-core'
+const directory = pkg.repository && typeof pkg.repository === 'object' ? pkg.repository.directory : undefined
+pkg.repository = {
+  type: 'git',
+  url: `git+https://github.com/${buildRepo}.git`,
+  ...(directory ? { directory } : {}),
+}
+
 // `workspace:*` must never reach the registry: pnpm-only protocol, npm clients
 // cannot resolve it. Two earlier manual releases shipped it by accident
 // (3.5.13-vuact.0 and 3.5.28-vuact.1), which is what this rewrite prevents.
