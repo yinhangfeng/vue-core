@@ -152,8 +152,11 @@ check('npm pack manifest', () => {
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   const parsed = JSON.parse(raw)
-  pack = Array.isArray(parsed) ? parsed[0] : parsed
-  const files = (pack.files ?? []).map(f => f.path)
+  // npm <= 11 returns an array of results; npm 12 returns an object keyed by
+  // package name. Both shapes have to work: the release workflow verifies before
+  // upgrading npm, the backfill job after, so the npm version differs per path.
+  pack = Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0]
+  const files = (pack.files ?? []).map(f => (typeof f === 'string' ? f : f.path))
   assert(files.includes('package.json'), 'package.json missing from tarball')
   assert(files.some(f => f.startsWith('dist/')), 'no dist/ files in tarball')
 
